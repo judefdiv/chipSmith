@@ -13,12 +13,13 @@
 #include <string>					//string goodies
 #include <set>
 #include <map>
+#include <exception>   // add this
 
 // #include "chipsmith/genFunc.hpp"
 #include "chipsmith/toolFlow.hpp"
 #include "toml/toml.hpp"
 
-#define versionNo 0.1
+#define versionNo 0.2
 #define configFile "config.toml"
 
 using namespace std;
@@ -37,7 +38,7 @@ int RunToolFromConfig(string fileName);
  */
 
 int main(int argc, char* argv[]){
-	// welcomeScreen();
+	//welcomeScreen();
 	if(!RunTool(argc, argv)) return 0;
 
 	return 0;
@@ -124,7 +125,7 @@ int RunTool(int argCount, char** argValues){
  */
 
 int RunToolFromConfig(string fileName){
-	cout << "Importing execution parameters from config.toml" << endl;
+	cout << "Importing execution parameters from \"" << fileName << "\"" << endl;
 
 	const auto mainConfig  = toml::parse(fileName);
 	map<string, string> run_para = toml::get<map<string, string>>(mainConfig.at("File_Location"));
@@ -171,7 +172,7 @@ int RunToolFromConfig(string fileName){
 
 	if(!command.compare("g")){
 		if(defFName.compare("\0") && gdsFName.compare("\0") && lefFName.compare("\0")){
-			forgeChip(lefFName, defFName, gdsFName, configFile);
+			forgeChip(lefFName, defFName, gdsFName, fileName);
 			return 0;
 		}
 		else{

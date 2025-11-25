@@ -10,6 +10,8 @@
  */
 
 #include "chipsmith/chipFill.hpp"
+#include <unordered_map>
+#include <stdexcept>
 
 /**
  * [chipSmith::genGDS - Creates the GDS file]
@@ -21,7 +23,9 @@ int chipSmith::toGDS(const string &gdsFileName){
   gdsSTR GDSmainSTR;
 
   this->importGates();
-  if(this->fillEnable) this->importFill();
+  // Always import GDS_LOCATIONS (fill + vias); fillEnable only controls *placement*
+  this->importFill();
+  
   this->placeGates();
   this->placeNets();
   this->placeBias();
@@ -75,17 +79,134 @@ int chipSmith::importData(const string &lefFileName, const string &defFileName, 
   // }
 
   // Config file
-  const auto mainConfig = toml::parse(conFileName);
-  this->gdsFileLoc      = toml::get<map<string, string>>(mainConfig.at("GDS_CELL_LOCATIONS"));
-  this->lef2gdsNames    = toml::get<map<string, string>>(mainConfig.at("GDS_MAIN_STR_NAME"));
-  this->gdsFillFileLoc  = toml::get<map<string, string>>(mainConfig.at("GDS_LOCATIONS"));
-  this->GateBiasCorX    = toml::get<map<string, int>>(mainConfig.at("Biasing_Coordinate"));
+  std::cout << "Importing chipSmith config from \"" << conFileName << "\"" << std::endl;
+
+  const auto mainConfig = toml::parse(conFileName);  // this is an unordered_map<string, toml::value>
+
+  // Helper: fetch a top-level table and complain nicely if it is missing
+  auto expectTopTable = [&](const char *key) -> const toml::value& {
+    auto it = mainConfig.find(key);
+    if(it == mainConfig.end()){
+      std::cerr << "chipSmith config error in \"" << conFileName
+                << "\": missing top-level table [" << key << "]" << std::endl;
+      std::cerr << "  Available top-level keys are:" << std::endl;
+      for(const auto &kv : mainConfig){
+        std::cerr << "    [" << kv.first << "]" << std::endl;
+      }
+      throw std::runtime_error(std::string("missing top-level table [") + key + "]");
+    }
+    return it->second;
+  };
+
+  // These are the three old flat tables, unchanged
+  this->gdsFileLoc     = toml::get<std::map<std::string, std::string>>(
+                           expectTopTable("GDS_CELL_LOCATIONS"));
+  this->lef2gdsNames   = toml::get<std::map<std::string, std::string>>(
+                           expectTopTable("GDS_MAIN_STR_NAME"));
+  this->gdsFillFileLoc = toml::get<std::map<std::string, std::string>>(
+                           expectTopTable("GDS_LOCATIONS"));
+						   
+  // NEW: layer lookup and GDS layer mapping
+  try {
+    this->layerLookup =
+        toml::get<std::map<std::string, std::string>>(
+            expectTopTable("LAYER_LOOKUP"));
+  }
+  catch(const std::exception &e){
+    std::cerr << "Warning: no [LAYER_LOOKUP] table in \"" << conFileName
+              << "\"; using identity mapping for DEF layer names." << std::endl;
+    this->layerLookup.clear();
+  }
+
+  try {
+    this->metalLayerGds =
+        toml::get<std::map<std::string, int>>(
+            expectTopTable("METALLAYER_GDSLAYER"));
+  }
+  catch(const std::exception &e){
+    std::cerr << "Warning: no [METALLAYER_GDSLAYER] table in \""
+              << conFileName << "\"; falling back to legacy 10/30." << std::endl;
+    this->metalLayerGds.clear();
+    // Legacy defaults (for the old metal1/metal2 case)
+    this->metalLayerGds["metal1"] = 10;
+    this->metalLayerGds["metal2"] = 30;
+  }
+  
+  // NEW: VIA_STRATEGY – nested table: [VIA_STRATEGY.M1] M3 = "ViaM1M3", etc.
+  this->viaStrategy.clear();
+  try {
+    const auto &viaRoot = expectTopTable("VIA_STRATEGY");
+    auto viaRootMap =
+        toml::get<std::unordered_map<std::string, toml::value>>(viaRoot);
+
+    for(const auto &kv : viaRootMap){
+      const std::string &fromLayer = kv.first;   // e.g. "M1"
+      const toml::value &sub       = kv.second;
+
+      // inner table: e.g. { "M3" = "ViaM1M3" }
+      auto inner =
+          toml::get<std::map<std::string, std::string>>(sub);
+
+      this->viaStrategy[fromLayer] = std::move(inner);
+    }
+  }
+  catch(const std::exception &){
+    std::cerr << "Warning: no [VIA_STRATEGY] table in \"" << conFileName
+              << "\"; vias will fall back to hard-coded ViaM1M3." << std::endl;
+    this->viaStrategy.clear();
+  }
+
+  // Translate new nested [Biasing_Coordinate.*] table into old GateBiasCorX map
+  this->GateBiasCorX.clear();
+
+  const auto &biasRoot = expectTopTable("Biasing_Coordinate");
+  // Convert the Biasing_Coordinate table to a map<string, toml::value>
+  auto biasMap = toml::get<std::unordered_map<std::string, toml::value>>(biasRoot);
+
+  // biasMap is a map of:
+  //   "AND2T" -> { top = [95], bottom = [] }
+  //   "OR2T"  -> { top = [85], bottom = [] }
+  //   etc.
+  for(const auto &cellItem : biasMap){
+    const std::string &logicalName = cellItem.first;      // e.g. "AND2T"
+    const toml::value &sub        = cellItem.second;
+
+    // We use the first entry of "top" as the x-offset (in microns)
+    std::vector<int> topVec;
+    try {
+      topVec = toml::find<std::vector<int>>(sub, "top");
+    }
+    catch(const std::out_of_range &){
+      // no "top" array; skip this cell
+      continue;
+    }
+
+    if(topVec.empty()){
+      continue;
+    }
+    int xCoord = topVec[0];
+
+    // Map logical name -> actual GDS main structure name, if available
+    std::string gdsName = logicalName;
+    auto itMap = this->lef2gdsNames.find(logicalName);
+    if(itMap != this->lef2gdsNames.end()){
+      gdsName = itMap->second;   // e.g. "LSmitll_AND2T_v2p1"
+    }
+
+    this->GateBiasCorX[gdsName] = xCoord;
+  }
+
 
   /***************************************************************************
    ************************** Fill Parameters ********************************
    ***************************************************************************/
 
   const auto &Para = toml::find(mainConfig, "Parameters");
+  
+  // Units from config (double)
+  this->cfgUnits = toml::find<double>(Para, "configFileUnits");  // e.g., 1e-6
+  this->gdsUnits = toml::find<double>(Para, "gdsUnits");          // e.g., 1e-9
+  this->U = this->cfgUnits / this->gdsUnits;                      // e.g., 1000.0
 
   auto element = toml::find(Para, "fill");
   this->fillEnable = toml::get<bool>(element);
@@ -94,13 +215,32 @@ int chipSmith::importData(const string &lefFileName, const string &defFileName, 
   this->fillCor = toml::get<vector<int>>(element);
 
   element = toml::find(Para, "gateHeights");
-  this->gateHeight = toml::get<int>(element) * 1000;
+  this->gateHeight = toGDSi(toml::get<int>(element));
 
   element = toml::find(Para, "PTLwidth");
-  this->PTLwidth = toml::get<float>(element) * 1000;
+  this->PTLwidth = toGDSi(toml::get<float>(element));
+  
+  // NEW: bias line widths (default to PTLwidth if not present)
+  this->mainBiasLineWidth = this->PTLwidth;
+  this->biasBranchWidth   = this->PTLwidth;
 
-  element   = toml::find(Para, "gridSize");
-  this->gridSize    = toml::get<int>(element);
+  try {
+    element = toml::find(Para, "mainBiasLineWidth");
+    this->mainBiasLineWidth = toGDSi(toml::get<float>(element));
+  }
+  catch(const std::exception&) {
+    // keep default = PTLwidth
+  }
+
+  try {
+    element = toml::find(Para, "biasBranchWidth");
+    this->biasBranchWidth = toGDSi(toml::get<float>(element));
+  }
+  catch(const std::exception&) {
+    // keep default = PTLwidth
+  }
+
+  this->gridSize = toml::get<int>(toml::find(Para, "gridSize"));;
 
   gridLX = (fillCor[2] - fillCor[0])/this->gridSize;
   gridLY = (fillCor[3] - fillCor[1])/this->gridSize;
@@ -152,8 +292,8 @@ int chipSmith::placeGates(){
 
   for(auto &itComps: defFile.comps){
     GDSdefSTR.SREF.push_back(drawSREF(this->lef2gdsNames[itComps.getCompType()],
-                                      itComps.getCorX() * 10,
-                                      itComps.getCorY() * 10));
+                                      itComps.getCorX() * this->gridSize,
+                                      itComps.getCorY() * this->gridSize));
   }
 
   gdsF.setSTR(GDSdefSTR);
@@ -194,25 +334,72 @@ int chipSmith::placeNets(){
       corY.clear();
 
       for(unsigned int i = 0; i < itPath.ptX.size(); i++){
-        corX.push_back(itPath.ptX[i] * 10);
-        corY.push_back(itPath.ptY[i] * 10);
+        corX.push_back(itPath.ptX[i] * this->gridSize);
+        corY.push_back(itPath.ptY[i] * this->gridSize);
       }
-      if(!itPath.LAYER.compare("metal1")){
-        GDSroute.PATH.push_back(drawPath(10, this->PTLwidth, corX, corY));
+      // Map DEF route layer to a GDS layer using config
+      std::string defLayer = itPath.LAYER;   // e.g. "M1", "M3", "metal1", ...
+      std::string canonical = defLayer;
+
+      // Optional translation via [LAYER_LOOKUP]
+      auto itL = this->layerLookup.find(defLayer);
+      if(itL != this->layerLookup.end()){
+        canonical = itL->second;             // e.g. "metal1" -> "M1"
       }
-      else if(!itPath.LAYER.compare("metal2")){
-        GDSroute.PATH.push_back(drawPath(30, this->PTLwidth, corX, corY));
+
+      // Now map canonical metal name to GDS layer via [METALLAYER_GDSLAYER]
+      auto itG = this->metalLayerGds.find(canonical);
+      if(itG == this->metalLayerGds.end()){
+        std::cout << "Warning: no GDS mapping for DEF layer \""
+                  << defLayer << "\" (canonical \"" << canonical
+                  << "\"); skipping route segment." << std::endl;
+        continue;
       }
+
+      int gdsLayer = itG->second;            // e.g. 10 for M1, 30 for M3
+
+      GDSroute.PATH.push_back(drawPath(gdsLayer, this->PTLwidth, corX, corY));
     }
   }
 
   /**
    * VIAS
+   *
+   * We assume each boundary between two consecutive route segments
+   * that are on different layers needs a via.
    */
-
   for(auto &itNet: this->defFile.nets){
-    for(int i = 0; i < itNet.routes.size() -1; i++){
-      GDSvia.SREF.push_back(drawSREF("ViaM1M3", itNet.routes[i].ptX.back() * 10, itNet.routes[i].ptY.back() * 10));
+    if(itNet.routes.size() < 2){
+      continue;
+    }
+
+    for(std::size_t i = 0; i + 1 < itNet.routes.size(); ++i){
+      auto &seg = itNet.routes[i];
+      auto &next = itNet.routes[i+1];
+
+      if(seg.ptX.empty() || seg.ptY.empty()){
+        continue;
+      }
+
+	  // Logical layer names as they appear in the DEF, e.g. "M1", "M3"
+      std::string fromLayer = seg.LAYER;
+      std::string toLayer   = next.LAYER;
+
+      // Default via cell name
+      std::string viaCell = "ViaM1M3";
+
+      // Try to look up a more specific via cell using VIA_STRATEGY
+      auto itFrom = this->viaStrategy.find(fromLayer);
+      if(itFrom != this->viaStrategy.end()){
+        auto itTo = itFrom->second.find(toLayer);
+        if(itTo != itFrom->second.end()){
+          viaCell = itTo->second;
+        }
+      }
+
+      int vx = seg.ptX.back() * this->gridSize;
+      int vy = seg.ptY.back() * this->gridSize;
+      GDSvia.SREF.push_back(drawSREF(viaCell, vx, vy));
     }
   }
 
@@ -285,17 +472,20 @@ int chipSmith::placeFill(){
 
     // cout << "N: " << comps.name << " " << comps.xCor << ", " << comps.yCor << endl;
 
-    int x_0 = (comps.xCor) - (fillCor[0] *1000) + (this->cellSizes[comps.name][0]);
-    int y_0 = (comps.yCor) - (fillCor[1] *1000) + (this->cellSizes[comps.name][1]);
-    int x_1 = (comps.xCor) - (fillCor[0] *1000) + (this->cellSizes[comps.name][2]);
-    int y_1 = (comps.yCor) - (fillCor[1] *1000) + (this->cellSizes[comps.name][3]);
+    int x_0 = (comps.xCor) - toGDSi(fillCor[0]) + (this->cellSizes[comps.name][0]);
+    int y_0 = (comps.yCor) - toGDSi(fillCor[1]) + (this->cellSizes[comps.name][1]);
+    int x_1 = (comps.xCor) - toGDSi(fillCor[0]) + (this->cellSizes[comps.name][2]);
+    int y_1 = (comps.yCor) - toGDSi(fillCor[1]) + (this->cellSizes[comps.name][3]);
 
     // cout << "x_1, y_1; x_2, y_2: " << x_0 << ", " <<  y_0 << "; "<< x_1 << ", " <<  y_1 << endl;
+	
+	// size of one grid cell in GDS ints
+    const double cell_in_gds = toGDSi(this->gridSize); // e.g., 1000 * 10 = 10000
 
-    x_0 = constrain(x_0 / 10000, 0, gridLX);
-    y_0 = constrain(y_0 / 10000, 0, gridLY);
-    x_1 = constrain(x_1 / 10000, 0, gridLX);
-    y_1 = constrain(y_1 / 10000, 0, gridLY);
+    x_0 = constrain((int)std::floor(x_0 / toGDSi(this->gridSize)), 0, gridLX);
+    y_0 = constrain((int)std::floor(y_0 / toGDSi(this->gridSize)), 0, gridLY);
+    x_1 = constrain((int)std::floor(x_1 / toGDSi(this->gridSize)), 0, gridLX);
+    y_1 = constrain((int)std::floor(y_1 / toGDSi(this->gridSize)), 0, gridLY);
 
 
     for(unsigned int i = x_0; i < x_1; i++){
@@ -350,15 +540,15 @@ int chipSmith::placeFill(){
    */
 
   for(const auto &vias: this->gdsF.STR[viaIndex].SREF){
-    int x_0 = (vias.xCor) - (fillCor[0] *1000) + (viaSize[0]);
-    int y_0 = (vias.yCor) - (fillCor[1] *1000) + (viaSize[1]);
-    int x_1 = (vias.xCor) - (fillCor[0] *1000) + (viaSize[2]);
-    int y_1 = (vias.yCor) - (fillCor[1] *1000) + (viaSize[3]);
+    int x_0 = (vias.xCor) - toGDSi(fillCor[0]) + (viaSize[0]);
+    int y_0 = (vias.yCor) - toGDSi(fillCor[1]) + (viaSize[1]);
+    int x_1 = (vias.xCor) - toGDSi(fillCor[0]) + (viaSize[2]);
+    int y_1 = (vias.yCor) - toGDSi(fillCor[1]) + (viaSize[3]);
 
-    x_0 = constrain(round((float)x_0 / 10000), 0, gridLX);
-    y_0 = constrain(round((float)y_0 / 10000), 0, gridLY);
-    x_1 = constrain(round((float)x_1 / 10000), 0, gridLX);
-    y_1 = constrain(round((float)y_1 / 10000), 0, gridLY);
+    x_0 = constrain(round((float)x_0 / toGDSi(this->gridSize)), 0, gridLX);
+    y_0 = constrain(round((float)y_0 / toGDSi(this->gridSize)), 0, gridLY);
+    x_1 = constrain(round((float)x_1 / toGDSi(this->gridSize)), 0, gridLX);
+    y_1 = constrain(round((float)y_1 / toGDSi(this->gridSize)), 0, gridLY);
 
     for(unsigned int i = x_0; i < x_1; i++){
       for(unsigned int j = y_0; j < y_1; j++){
@@ -402,17 +592,17 @@ int chipSmith::placeFill(){
 
     for(unsigned int i = 0; i < path.xCor.size() -1; i++){
 
-      int x_0 = (path.xCor[i]) - (fillCor[0] *1000);
-      int y_0 = (path.yCor[i]) - (fillCor[1] *1000);
-      int x_1 = (path.xCor[i+1]) - (fillCor[0] *1000);
-      int y_1 = (path.yCor[i+1]) - (fillCor[1] *1000);
+      int x_0 = (path.xCor[i]) - toGDSi(fillCor[0]);
+      int y_0 = (path.yCor[i]) - toGDSi(fillCor[1]);
+      int x_1 = (path.xCor[i+1]) - toGDSi(fillCor[0]);
+      int y_1 = (path.yCor[i+1]) - toGDSi(fillCor[1]);
 
       // cout << "[" << path.layer/10 << "]: " << x_0 << ", " <<  y_0 << "; "<< x_1 << ", " <<  y_1 << endl;
 
-      x_0 /= 10000;
-      y_0 /= 10000;
-      x_1 /= 10000;
-      y_1 /= 10000;
+      x_0 /= toGDSi(this->gridSize);
+      y_0 /= toGDSi(this->gridSize);
+      x_1 /= toGDSi(this->gridSize);
+      y_1 /= toGDSi(this->gridSize);
 
       if(x_0 == x_1){
         //vertical
@@ -487,17 +677,17 @@ int chipSmith::placeFill(){
 
     // cout << "N: " << comps.name << " " << comps.xCor << ", " << comps.yCor << endl;
 
-    int x_0 = (comps.xCor) - (fillCor[0] *1000) + (this->cellSizes[comps.name][0]);
-    int y_0 = (comps.yCor) - (fillCor[1] *1000) + (this->cellSizes[comps.name][1]);
-    int x_1 = (comps.xCor) - (fillCor[0] *1000) + (this->cellSizes[comps.name][2]);
-    int y_1 = (comps.yCor) - (fillCor[1] *1000) + (this->cellSizes[comps.name][3]);
+    int x_0 = (comps.xCor) - toGDSi(fillCor[0]) + (this->cellSizes[comps.name][0]);
+    int y_0 = (comps.yCor) - toGDSi(fillCor[1]) + (this->cellSizes[comps.name][1]);
+    int x_1 = (comps.xCor) - toGDSi(fillCor[0]) + (this->cellSizes[comps.name][2]);
+    int y_1 = (comps.yCor) - toGDSi(fillCor[1]) + (this->cellSizes[comps.name][3]);
 
     // cout << "x_1, y_1; x_2, y_2: " << x_0 << ", " <<  y_0 << "; "<< x_1 << ", " <<  y_1 << endl;
 
-    x_0 = constrain(x_0 / 10000, 0, gridLX);
-    y_0 = constrain(y_0 / 10000, 0, gridLY);
-    x_1 = constrain(x_1 / 10000, 0, gridLX);
-    y_1 = constrain(y_1 / 10000, 0, gridLY);
+    x_0 = constrain(x_0 / toGDSi(this->gridSize), 0, gridLX);
+    y_0 = constrain(y_0 / toGDSi(this->gridSize), 0, gridLY);
+    x_1 = constrain(x_1 / toGDSi(this->gridSize), 0, gridLX);
+    y_1 = constrain(y_1 / toGDSi(this->gridSize), 0, gridLY);
 
     for(unsigned int i = x_0; i < x_1; i++){
       for(unsigned int j = y_0; j < y_1; j++){
@@ -525,17 +715,17 @@ int chipSmith::placeFill(){
 
     for(unsigned int i = 0; i < path.xCor.size() -1; i++){
 
-      int x_0 = (path.xCor[i]) - (fillCor[0] *1000);
-      int y_0 = (path.yCor[i]) - (fillCor[1] *1000);
-      int x_1 = (path.xCor[i+1]) - (fillCor[0] *1000);
-      int y_1 = (path.yCor[i+1]) - (fillCor[1] *1000);
+      int x_0 = (path.xCor[i]) - toGDSi(fillCor[0]);
+      int y_0 = (path.yCor[i]) - toGDSi(fillCor[1]);
+      int x_1 = (path.xCor[i+1]) - toGDSi(fillCor[0]);
+      int y_1 = (path.yCor[i+1]) - toGDSi(fillCor[1]);
 
       // cout << "[" << path.layer/10 << "]: " << x_0 << ", " <<  y_0 << "; "<< x_1 << ", " <<  y_1 << endl;
 
-      x_0 /= 10000;
-      y_0 /= 10000;
-      x_1 /= 10000;
-      y_1 /= 10000;
+      x_0 /= toGDSi(this->gridSize);
+      y_0 /= toGDSi(this->gridSize);
+      x_1 /= toGDSi(this->gridSize);
+      y_1 /= toGDSi(this->gridSize);
 
       if(x_0 == x_1){
         //vertical
@@ -601,7 +791,7 @@ int chipSmith::placeFill(){
     for(unsigned int x = 0; x < grid[i].size(); x++){
       for(unsigned int y = 0; y < grid[i][x].size(); y++){
         if(this->grid[i][x][y] == true){
-          GDSfil[i].SREF.push_back(drawSREF(gdsFillName[i], (fillCor[0] * 1000) + (x*10000), (fillCor[1] * 1000) + (y*10000)));
+          GDSfil[i].SREF.push_back(drawSREF(gdsFillName[i], toGDSi(fillCor[0]) + (x*toGDSi(this->gridSize)), toGDSi(fillCor[1]) + (y*toGDSi(this->gridSize))));
         }
       }
     }
@@ -636,7 +826,7 @@ int chipSmith::placeBias(){
 
   set<int> rowCor; // y-coordinates
 
-  int setOffset = 5000 + (this->gateHeight);
+  int setOffset = toGDSi(this->gridSize) / 2 + (this->gateHeight);
 
   for(const auto &itSTR: this->gdsF.STR[compIndex].SREF){
     rowCor.insert(itSTR.yCor + setOffset);
@@ -678,8 +868,8 @@ int chipSmith::placeBias(){
     }
   }
 
-  colCorMin -= gridSize *1000 / 2;
-  colCorMax += gridSize *1000 / 2;
+  colCorMin -= toGDSi(gridSize) / 2;
+  colCorMax += toGDSi(gridSize) / 2;
 
   // cout << "Left most coordinate: " << colCorMin / 1000 << endl;
   // cout << "Right most coordinate: " << colCorMax / 1000 << endl;
@@ -701,7 +891,7 @@ int chipSmith::placeBias(){
   for(setIt = rowCor.begin(); setIt != rowCor.end(); setIt++){
     corY.push_back(*setIt);
     corY.push_back(*setIt);
-    GDSbias.PATH.push_back(drawPath(50, this->PTLwidth, corX, corY));
+    GDSbias.PATH.push_back(drawPath(50, this->mainBiasLineWidth, corX, corY));
     corY.clear();
   }
 
@@ -714,12 +904,12 @@ int chipSmith::placeBias(){
   corX.push_back(colCorMin);
   corY.push_back(*setIt);
   corY.push_back(*setIt2);
-  GDSbias.PATH.push_back(drawPath(50, this->PTLwidth, corX, corY));
+  GDSbias.PATH.push_back(drawPath(50, this->mainBiasLineWidth, corX, corY));
 
   corX.clear();
   corX.push_back(colCorMax);
   corX.push_back(colCorMax);
-  GDSbias.PATH.push_back(drawPath(50, this->PTLwidth, corX, corY));
+  GDSbias.PATH.push_back(drawPath(50, this->mainBiasLineWidth, corX, corY));
 
   /***************************************************************************
    *********************** Connecting Gate to Main Grid **********************
@@ -731,11 +921,11 @@ int chipSmith::placeBias(){
     }
     corX.clear();
     corY.clear();
-    corX.push_back(itSTR.xCor + (this->GateBiasCorX[itSTR.name] * 1000));
-    corX.push_back(itSTR.xCor + (this->GateBiasCorX[itSTR.name] * 1000));
-    corY.push_back(itSTR.yCor + this->gateHeight + (gridSize * 500));
-    corY.push_back(itSTR.yCor + this->gateHeight - (gridSize * 500));
-    GDSbias.PATH.push_back(drawPath(50, this->PTLwidth, corX, corY));
+    corX.push_back(itSTR.xCor + (this->toGDSi(GateBiasCorX[itSTR.name])));
+    corX.push_back(itSTR.xCor + (this->toGDSi(GateBiasCorX[itSTR.name])));
+    corY.push_back(itSTR.yCor + this->gateHeight + toGDSi(gridSize)/2);
+    corY.push_back(itSTR.yCor + this->gateHeight - toGDSi(gridSize)/2);
+    GDSbias.PATH.push_back(drawPath(50, this->biasBranchWidth, corX, corY));
   }
 
   this->gdsF.setSTR(GDSbias);
@@ -789,20 +979,20 @@ int chipSmith::importGates(){
           GDSlefSTR.BOUNDARY.push_back(draw2ptBox(10,
                                                   0,
                                                   0,
-                                                  this->lefFile.macros[mactoIndex].getSizeX() * 1000,
-                                                  this->lefFile.macros[mactoIndex].getSizeY() * 1000));
+                                                  this->toGDSi(lefFile.macros[mactoIndex].getSizeX()),
+                                                  this->toGDSi(lefFile.macros[mactoIndex].getSizeY())));
           GDSlefSTR.BOUNDARY.push_back(draw2ptBox(30,
                                                   0,
                                                   0,
-                                                  this->lefFile.macros[mactoIndex].getSizeX() * 1000,
-                                                  this->lefFile.macros[mactoIndex].getSizeY() * 1000));
+                                                  this->toGDSi(lefFile.macros[mactoIndex].getSizeX()),
+                                                  this->toGDSi(lefFile.macros[mactoIndex].getSizeY())));
         }
         else{
           GDSlefSTR.BOUNDARY.push_back(draw2ptBox(200,
                                                   0,
                                                   0,
-                                                  this->lefFile.macros[mactoIndex].getSizeX() * 1000,
-                                                  this->lefFile.macros[mactoIndex].getSizeY() * 1000));
+                                                  this->toGDSi(lefFile.macros[mactoIndex].getSizeX()),
+                                                  this->toGDSi(lefFile.macros[mactoIndex].getSizeY())));
         }
         gdsF.setSTR(GDSlefSTR);
       }
@@ -833,7 +1023,7 @@ int chipSmith::importGates(){
         this->gdsF.calculate_STR_bounding_box(i, bar);
 
         for(unsigned int j = 0; j < 4; j++){
-          foo[j] = round(((float)bar[j])/10000)*10000;
+          foo[j] = round(((float)bar[j])/toGDSi(this->gridSize))*toGDSi(this->gridSize);
         }
 
         this->cellSizes.insert(pair<string, vector<int>>(this->lef2gdsNames[itGates], foo));
