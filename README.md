@@ -15,7 +15,7 @@ Version: 0.1
 The following packages is required to successfully compile and execute chipForge.
 
 ``` bash
-apt install build-essencials    # for compiling
+apt install build-essentials    # for compiling
 ```
 
 ### Installation

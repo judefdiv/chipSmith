@@ -11,6 +11,7 @@
 
 // ========================= Includes =========================
 #include "gdscpp/gdsCpp.hpp"
+#include <cstdint>
 // ====================== Miscellanious =======================
 using namespace std;
 

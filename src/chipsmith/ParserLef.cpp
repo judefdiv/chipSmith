@@ -36,6 +36,9 @@ int lef_file::importFile(const string &fileName){
 
   while(1){
     lineVec = splitFileLine(lefFile);
+	if(lineVec.size() == 0){		// ignore blank lines
+      continue;
+    }
     keyword = lineVec[0];
     if(blkEndWithName.find(keyword) != blkEndWithName.end()){
 
@@ -88,18 +91,26 @@ int lef_file::importFile(const string &fileName){
       }
 
     }
+	else if(keyword == "VERSION"       ||
+        keyword == "BUSBITCHARS"   ||
+        keyword == "DIVIDERCHAR"   ||
+        keyword == "MANUFACTURINGGRID" ||
+        keyword == "CLEARANCEMEASURE"  ||
+        keyword == "USEMINSPACING" ||
+        keyword == "SITE"          ||
+        keyword == "UNITS")
+    {
+      // LEF 5.x header / global configuration keywords that chipSmith does not use.
+      // We simply skip these lines (any nested blocks are consumed above).
+      continue;
+    }
     else {
-      // word not in the library, out error;
-
-      cout << "Error with line ->" << endl;
+      // Unknown top-level keyword: warn and skip (for forward compatibility)
+      cout << "Warning: unknown LEF keyword, skipping line ->" << endl;
       disVector(lineVec);
       cout << "<--------------------" << endl;
-
-      cout << "String not found in lef dictionary" << endl;
-      cout << "Totsiens!" << endl;
-      return 0;
+      continue;
     }
-
 
   }
   lefFile.close();
